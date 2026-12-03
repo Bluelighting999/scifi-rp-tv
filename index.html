@@ -149,39 +149,41 @@
 
 		var s = player.getPlayerState();
 		if ( state.pause ) { if ( s === YT.PlayerState.PLAYING || s === YT.PlayerState.BUFFERING ) player.pauseVideo(); }
-		else if ( s !== YT.PlayerState.PLAYING && s !== YT.PlayerState.BUFFERING ) player.playVideo();
+		else if ( s !== YT.PlayerState.PLAYING && s !== YT.PlayerState.BUFFERING && !advert ) player.playVideo();
 	}
 
 	// Stay in step: seek back to where the video should be, and keep it playing or paused as told.
+	// While YouTube plays an advert the player says "unstarted" (-1) but its clock runs (the advert's): leave it alone
+	// then, as pressing play or seeking can start the advert over. Only a running video is pulled back into step.
 	var clockAt = -1;
+	var advert = false;
 	setInterval( function ()
 	{
 		if ( !ready || !state.v ) return;
 		var s = player.getPlayerState();
+		var now = player.getCurrentTime();
+		var moving = clockAt >= 0 && Math.abs( now - clockAt ) > 0.25;
+		clockAt = now;
+		advert = s === -1 && moving;
+		if ( advert ) { say( "" ); setVolume( true ); return; }
+
 		if ( state.pause )
 		{
 			if ( s === YT.PlayerState.PLAYING ) player.pauseVideo();
-			if ( !state.live && Math.abs( player.getCurrentTime() - expected() ) > DRIFT ) player.seekTo( expected(), true );
+			if ( !state.live && Math.abs( now - expected() ) > DRIFT ) { player.seekTo( expected(), true ); clockAt = -1; }
 			return;
 		}
 		if ( s === YT.PlayerState.PLAYING && !state.live )
 		{
-			// While YouTube plays an advert the video's own clock stands still: leave it alone (a seek then can
-			// start the advert over). Only a video whose clock is running gets pulled back into step.
-			var now = player.getCurrentTime();
-			var running = clockAt >= 0 && Math.abs( now - clockAt ) > 0.25;
-			clockAt = now;
 			var want = expected();
 			var dur = player.getDuration();
 			var ended = dur > 0 && want >= dur; // it has ended; the game moves on
-			if ( running && !ended && Math.abs( now - want ) > DRIFT ) { player.seekTo( want, true ); clockAt = -1; }
+			if ( moving && !ended && Math.abs( now - want ) > DRIFT ) { player.seekTo( want, true ); clockAt = -1; }
 		}
 		else if ( s === YT.PlayerState.PAUSED || s === YT.PlayerState.CUED || s === -1 )
 		{
-			clockAt = -1;
 			player.playVideo();
 		}
-		else clockAt = -1;
 		setVolume( true );
 	}, CHECK_EVERY );
 </script>
