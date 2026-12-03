@@ -1,0 +1,182 @@
+<!doctype html>
+<!--
+	Sci-Fi RP TV player page (DECISIONS TV2). Every TV screen in the game loads this page in its browser and steers it
+	through the address's fragment, which the game rewrites without reloading the page:
+
+		#v=<video id>&p=<seconds>&seq=<n>&vol=<0-100>&pause=<0|1>&live=<0|1>
+
+	v      the YouTube video to play ("" = nothing)
+	p      where the video should be, as of the moment this fragment was written
+	seq    bumped by every play, seek, pause and resume: a new seq makes the page jump to p
+	vol    the volume this player hears it at (the game works out distance, walls and settings)
+	pause  1 while paused at p
+	live   1 for a live stream (no seeking; plays at the live edge)
+
+	The game can't run script in the page or read anything back, so the page keeps itself in step: every few seconds it
+	compares where the video is with where it should be and seeks if it has drifted (buffering, an advert).
+
+	Host it on any https static host (GitHub Pages, Cloudflare Pages, Netlify) and point the game at it with the host's
+	rp_tv_page ConVar. YouTube refuses embeds that come without a web page around them (error 153), which is why
+	the game doesn't load youtube.com/embed directly.
+
+	A clear sheet lies over the video: the game sends a click into the page when it loads it (browsers only let a page
+	play sound after a click), and the sheet makes sure that click never lands on YouTube's own buttons.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>Sci-Fi RP TV</title>
+<style>
+	html, body { margin: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+	#player, #player iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+	#sheet { position: absolute; inset: 0; z-index: 2; background: transparent; }
+	#msg {
+		position: absolute; left: 0; right: 0; bottom: 8%; z-index: 3; text-align: center;
+		font: 700 28px/1.3 "Segoe UI", Arial, sans-serif; letter-spacing: 2px; color: #8fdbe6;
+		text-shadow: 0 0 6px #000; pointer-events: none;
+	}
+</style>
+</head>
+<body>
+<div id="player"></div>
+<div id="sheet"></div>
+<div id="msg">TUNING...</div>
+<script>
+	"use strict";
+
+	var DRIFT = 2.5;        // seconds out of step before the page seeks
+	var CHECK_EVERY = 3000; // ms between checks
+
+	var state = read();
+	var receivedAt = performance.now();
+	var player = null;
+	var ready = false;
+	var loadedId = null;
+	var appliedSeq = null;
+	var lastVolume = -1;
+
+	function read()
+	{
+		var q = new URLSearchParams( location.hash.replace( /^#/, "" ) );
+		var id = q.get( "v" ) || "";
+		var p = parseFloat( q.get( "p" ) || "0" );
+		var vol = parseInt( q.get( "vol" ) || "0", 10 );
+		return {
+			v: /^[A-Za-z0-9_-]{11}$/.test( id ) ? id : "",
+			p: isFinite( p ) && p > 0 ? p : 0,
+			seq: q.get( "seq" ) || "0",
+			vol: isFinite( vol ) ? Math.max( 0, Math.min( 100, vol ) ) : 0,
+			pause: q.get( "pause" ) === "1",
+			live: q.get( "live" ) === "1"
+		};
+	}
+
+	// Where the video should be now: p plus the time since this fragment arrived, unless paused.
+	function expected()
+	{
+		return state.p + (state.pause ? 0 : (performance.now() - receivedAt) / 1000);
+	}
+
+	function say( text ) { document.getElementById( "msg" ).textContent = text || ""; }
+
+	window.addEventListener( "hashchange", function ()
+	{
+		state = read();
+		receivedAt = performance.now();
+		apply();
+	} );
+
+	window.onYouTubeIframeAPIReady = function ()
+	{
+		player = new YT.Player( "player", {
+			width: "100%",
+			height: "100%",
+			playerVars: {
+				autoplay: 1, controls: 0, disablekb: 1, fs: 0, iv_load_policy: 3, rel: 0, playsinline: 1, cc_load_policy: 0,
+				origin: location.origin
+			},
+			events: {
+				onReady: function () { ready = true; apply(); },
+				onStateChange: function ( e )
+				{
+					// no captions on a TV unless the video forces them
+					if ( e.data === YT.PlayerState.PLAYING ) { say( "" ); try { player.unloadModule( "captions" ); } catch ( x ) { } }
+					else if ( e.data === YT.PlayerState.BUFFERING ) say( "" );
+					else if ( e.data === YT.PlayerState.ENDED ) say( "" );
+					setVolume( true );
+				},
+				onError: function ( e )
+				{
+					var why = { 2: "BAD VIDEO ID", 5: "PLAYER ERROR", 100: "VIDEO NOT FOUND OR PRIVATE", 101: "EMBEDDING NOT ALLOWED", 150: "EMBEDDING NOT ALLOWED", 153: "EMBEDDING REFUSED" };
+					say( why[e.data] || ("PLAYBACK ERROR " + e.data) );
+				}
+			}
+		} );
+	};
+
+	function setVolume( force )
+	{
+		if ( !ready ) return;
+		if ( !force && state.vol === lastVolume ) return;
+		lastVolume = state.vol;
+		if ( state.vol <= 0 ) { player.mute(); }
+		else { player.unMute(); player.setVolume( state.vol ); }
+	}
+
+	function apply()
+	{
+		if ( !ready ) return;
+
+		if ( state.v !== loadedId )
+		{
+			loadedId = state.v;
+			appliedSeq = state.seq;
+			if ( !state.v ) { player.stopVideo(); say( "" ); return; }
+			say( "TUNING..." );
+			var opts = { videoId: state.v };
+			if ( !state.live ) opts.startSeconds = expected();
+			if ( state.pause ) player.cueVideoById( opts ); else player.loadVideoById( opts );
+		}
+		else if ( state.seq !== appliedSeq )
+		{
+			appliedSeq = state.seq;
+			if ( !state.live ) player.seekTo( expected(), true );
+		}
+
+		setVolume( false );
+
+		var s = player.getPlayerState();
+		if ( state.pause ) { if ( s === YT.PlayerState.PLAYING || s === YT.PlayerState.BUFFERING ) player.pauseVideo(); }
+		else if ( s !== YT.PlayerState.PLAYING && s !== YT.PlayerState.BUFFERING ) player.playVideo();
+	}
+
+	// Stay in step: seek back to where the video should be, and keep it playing or paused as told.
+	setInterval( function ()
+	{
+		if ( !ready || !state.v ) return;
+		var s = player.getPlayerState();
+		if ( state.pause )
+		{
+			if ( s === YT.PlayerState.PLAYING ) player.pauseVideo();
+			if ( !state.live && Math.abs( player.getCurrentTime() - expected() ) > DRIFT ) player.seekTo( expected(), true );
+			return;
+		}
+		if ( s === YT.PlayerState.PLAYING && !state.live )
+		{
+			var want = expected();
+			var dur = player.getDuration();
+			if ( dur > 0 && want >= dur ) return; // it has ended; the game moves on
+			if ( Math.abs( player.getCurrentTime() - want ) > DRIFT ) player.seekTo( want, true );
+		}
+		else if ( s === YT.PlayerState.PAUSED || s === YT.PlayerState.CUED || s === -1 )
+		{
+			player.playVideo();
+		}
+		setVolume( true );
+	}, CHECK_EVERY );
+</script>
+<script src="https://www.youtube.com/iframe_api"></script>
+</body>
+</html>
