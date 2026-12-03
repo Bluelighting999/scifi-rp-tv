@@ -153,6 +153,7 @@
 	}
 
 	// Stay in step: seek back to where the video should be, and keep it playing or paused as told.
+	var clockAt = -1;
 	setInterval( function ()
 	{
 		if ( !ready || !state.v ) return;
@@ -165,15 +166,22 @@
 		}
 		if ( s === YT.PlayerState.PLAYING && !state.live )
 		{
+			// While YouTube plays an advert the video's own clock stands still: leave it alone (a seek then can
+			// start the advert over). Only a video whose clock is running gets pulled back into step.
+			var now = player.getCurrentTime();
+			var running = clockAt >= 0 && Math.abs( now - clockAt ) > 0.25;
+			clockAt = now;
 			var want = expected();
 			var dur = player.getDuration();
-			if ( dur > 0 && want >= dur ) return; // it has ended; the game moves on
-			if ( Math.abs( player.getCurrentTime() - want ) > DRIFT ) player.seekTo( want, true );
+			var ended = dur > 0 && want >= dur; // it has ended; the game moves on
+			if ( running && !ended && Math.abs( now - want ) > DRIFT ) { player.seekTo( want, true ); clockAt = -1; }
 		}
 		else if ( s === YT.PlayerState.PAUSED || s === YT.PlayerState.CUED || s === -1 )
 		{
+			clockAt = -1;
 			player.playVideo();
 		}
+		else clockAt = -1;
 		setVolume( true );
 	}, CHECK_EVERY );
 </script>
