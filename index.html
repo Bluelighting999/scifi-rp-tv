@@ -110,6 +110,7 @@
 				onReady: function () { ready = true; apply(); },
 				onStateChange: function ( e )
 				{
+					if ( state.u ) return; // a video file is showing; the hidden YouTube player says nothing
 					// no captions on a TV unless the video forces them
 					if ( e.data === YT.PlayerState.PLAYING ) { say( "" ); try { player.unloadModule( "captions" ); } catch ( x ) { } }
 					else if ( e.data === YT.PlayerState.BUFFERING ) say( "" );
@@ -118,6 +119,7 @@
 				},
 				onError: function ( e )
 				{
+					if ( state.u ) return;
 					var why = { 2: "BAD VIDEO ID", 5: "PLAYER ERROR", 100: "VIDEO NOT FOUND OR PRIVATE", 101: "EMBEDDING NOT ALLOWED", 150: "EMBEDDING NOT ALLOWED", 153: "EMBEDDING REFUSED" };
 					say( why[e.data] || ("PLAYBACK ERROR " + e.data) );
 				}
@@ -139,7 +141,7 @@
 		showFile( !!state.u );
 		if ( state.u )
 		{
-			if ( ready && loadedId ) { player.stopVideo(); loadedId = null; }
+			if ( ready && loadedId ) { player.stopVideo(); loadedId = null; say( "" ); }
 			applyFile();
 			return;
 		}
@@ -250,7 +252,7 @@
 	video.addEventListener( "playing", function () { say( "" ); } );
 	video.addEventListener( "error", function ()
 	{
-		if ( fileSrc ) say( "THIS VIDEO FILE CAN'T PLAY HERE (TRY A .WEBM)" );
+		if ( fileSrc ) say( "THIS VIDEO FILE CAN'T PLAY HERE" );
 	} );
 
 	function fileTick()
