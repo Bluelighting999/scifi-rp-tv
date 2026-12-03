@@ -4,16 +4,20 @@
 	through the address's fragment, which the game rewrites without reloading the page:
 
 		#v=<video id>&p=<seconds>&seq=<n>&vol=<0-100>&pause=<0|1>&live=<0|1>
+		#u=<escaped https address of a video file>&p=...   (DECISIONS TV11: .mp4 / .webm files, played in a <video>)
 
 	v      the YouTube video to play ("" = nothing)
+	u      instead of v: a video file to play directly (no YouTube, no adverts)
 	p      where the video should be, as of the moment this fragment was written
 	seq    bumped by every play, seek, pause and resume: a new seq makes the page jump to p
 	vol    the volume this player hears it at (the game works out distance, walls and settings)
 	pause  1 while paused at p
 	live   1 for a live stream (no seeking; plays at the live edge)
 
-	The game can't run script in the page or read anything back, so the page keeps itself in step: every few seconds it
-	compares where the video is with where it should be and seeks if it has drifted (buffering, an advert).
+	The game can't run script in the page, so the page keeps itself in step: every few seconds it compares where the
+	video is with where it should be and seeks if it has drifted (buffering). The one thing it tells the game: a video
+	file's length, written back into its own address as &dur=<seconds> (history.replaceState, no reload), which the
+	game reads from the browser's address; YouTube's lengths the game looks up itself.
 
 	Host it on any https static host (GitHub Pages, Cloudflare Pages, Netlify) and point the game at it with the host's
 	rp_tv_page ConVar. YouTube refuses embeds that come without a web page around them (error 153), which is why
@@ -31,6 +35,7 @@
 <style>
 	html, body { margin: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
 	#player, #player iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+	#file { position: absolute; inset: 0; width: 100%; height: 100%; background: #000; object-fit: contain; display: none; z-index: 1; }
 	#sheet { position: absolute; inset: 0; z-index: 2; background: transparent; }
 	#msg {
 		position: absolute; left: 0; right: 0; bottom: 8%; z-index: 3; text-align: center;
@@ -41,6 +46,7 @@
 </head>
 <body>
 <div id="player"></div>
+<video id="file" playsinline preload="auto"></video>
 <div id="sheet"></div>
 <div id="msg">TUNING...</div>
 <script>
@@ -63,8 +69,11 @@
 		var id = q.get( "v" ) || "";
 		var p = parseFloat( q.get( "p" ) || "0" );
 		var vol = parseInt( q.get( "vol" ) || "0", 10 );
+		var u = q.get( "u" ) || "";
+		u = u.length <= 400 && /^https:\/\/[^\s"'<>\\#]+$/i.test( u ) ? u : "";
 		return {
-			v: /^[A-Za-z0-9_-]{11}$/.test( id ) ? id : "",
+			u: u,
+			v: !u && /^[A-Za-z0-9_-]{11}$/.test( id ) ? id : "",
 			p: isFinite( p ) && p > 0 ? p : 0,
 			seq: q.get( "seq" ) || "0",
 			vol: isFinite( vol ) ? Math.max( 0, Math.min( 100, vol ) ) : 0,
@@ -127,6 +136,14 @@
 
 	function apply()
 	{
+		showFile( !!state.u );
+		if ( state.u )
+		{
+			if ( ready && loadedId ) { player.stopVideo(); loadedId = null; }
+			applyFile();
+			return;
+		}
+		stopFile();
 		if ( !ready ) return;
 
 		if ( state.v !== loadedId )
@@ -152,6 +169,107 @@
 		else if ( s !== YT.PlayerState.PLAYING && s !== YT.PlayerState.BUFFERING && !advert ) player.playVideo();
 	}
 
+	// ---- video files (DECISIONS TV11): a plain <video>, kept in step the same way ----
+
+	var video = document.getElementById( "file" );
+	var fileSrc = null;
+	var fileSeq = null;
+
+	function showFile( on )
+	{
+		video.style.display = on ? "block" : "none";
+		document.getElementById( "player" ).style.visibility = on ? "hidden" : "visible";
+	}
+
+	function stopFile()
+	{
+		if ( fileSrc === null ) return;
+		fileSrc = null;
+		video.pause();
+		video.removeAttribute( "src" );
+		video.load();
+	}
+
+	function hasLength() { return isFinite( video.duration ) && video.duration > 0; }
+	function fileEnded() { return hasLength() && expected() >= video.duration - 0.05; }
+
+	function seekFile()
+	{
+		if ( !hasLength() ) return;
+		video.currentTime = Math.max( 0, Math.min( expected(), video.duration - 0.05 ) );
+	}
+
+	function playFile()
+	{
+		var p = video.play();
+		if ( p && p.catch ) p.catch( function () { } ); // until the game's click lets it start with sound
+	}
+
+	function fileVolume()
+	{
+		video.muted = state.vol <= 0;
+		video.volume = Math.max( 0, Math.min( 1, state.vol / 100 ) );
+	}
+
+	// Tells the game the file's length: &dur= on the end of this page's own address, without reloading it.
+	function reportLength()
+	{
+		if ( !state.u || !hasLength() ) return;
+		var hash = location.hash.replace( /^#/, "" ).replace( /(^|&)dur=[^&]*/g, "" ).replace( /^&/, "" );
+		var next = "#" + hash + (hash ? "&" : "") + "dur=" + video.duration.toFixed( 1 );
+		if ( location.hash !== next ) history.replaceState( null, "", location.pathname + location.search + next );
+	}
+
+	function applyFile()
+	{
+		if ( state.u !== fileSrc )
+		{
+			fileSrc = state.u;
+			fileSeq = state.seq;
+			say( "TUNING..." );
+			video.src = state.u;
+		}
+		else if ( state.seq !== fileSeq )
+		{
+			fileSeq = state.seq;
+			seekFile();
+		}
+
+		fileVolume();
+		if ( state.pause ) { if ( !video.paused ) video.pause(); }
+		else if ( video.paused && video.readyState >= 1 && !fileEnded() ) playFile();
+		reportLength();
+	}
+
+	video.addEventListener( "loadedmetadata", function ()
+	{
+		seekFile();
+		reportLength();
+		if ( !state.pause && !fileEnded() ) playFile();
+	} );
+	video.addEventListener( "playing", function () { say( "" ); } );
+	video.addEventListener( "error", function ()
+	{
+		if ( fileSrc ) say( "THIS VIDEO FILE CAN'T PLAY HERE (TRY A .WEBM)" );
+	} );
+
+	function fileTick()
+	{
+		if ( video.readyState < 1 ) return;
+		reportLength();
+		fileVolume();
+		var want = Math.min( expected(), video.duration );
+		if ( state.pause )
+		{
+			if ( !video.paused ) video.pause();
+			if ( Math.abs( video.currentTime - want ) > DRIFT ) seekFile();
+			return;
+		}
+		if ( fileEnded() ) return; // it has ended; the game moves on
+		if ( video.paused ) { playFile(); return; }
+		if ( Math.abs( video.currentTime - want ) > DRIFT ) seekFile();
+	}
+
 	// Stay in step: seek back to where the video should be, and keep it playing or paused as told.
 	// While YouTube plays an advert the player says "unstarted" (-1) but its clock runs (the advert's): leave it alone
 	// then, as pressing play or seeking can start the advert over. Only a running video is pulled back into step.
@@ -159,6 +277,7 @@
 	var advert = false;
 	setInterval( function ()
 	{
+		if ( state.u ) { fileTick(); return; }
 		if ( !ready || !state.v ) return;
 		var s = player.getPlayerState();
 		var now = player.getCurrentTime();
