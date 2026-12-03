@@ -253,17 +253,8 @@
 		if ( fileSrc ) say( "THIS VIDEO FILE CAN'T PLAY HERE (TRY A .WEBM)" );
 	} );
 
-	function probe()
-	{
-		var e = video.error ? video.error.code : 0;
-		var st = video.readyState + "." + video.networkState + "." + e + "." + (video.canPlayType( "video/webm; codecs=vp9" ) ? 1 : 0) + (video.canPlayType( "video/mp4; codecs=avc1.42E01E" ) ? 1 : 0);
-		var hash = location.hash.replace( /^#/, "" ).replace( /(^|&)st=[^&]*/g, "" ).replace( /^&/, "" );
-		history.replaceState( null, "", location.pathname + location.search + "#" + hash + "&st=" + st );
-	}
-
 	function fileTick()
 	{
-		probe();
 		if ( video.readyState < 1 ) return;
 		reportLength();
 		fileVolume();
