@@ -37,6 +37,8 @@
 	#player, #player iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
 	#file { position: absolute; inset: 0; width: 100%; height: 100%; background: #000; object-fit: contain; display: none; z-index: 1; }
 	#sheet { position: absolute; inset: 0; z-index: 2; background: transparent; }
+	/* during an advert the bottom-right corner is open, so the game's clicks reach YouTube's skip button (TV13) */
+	#sheet.ad { clip-path: polygon(0 0, 100% 0, 100% 74%, 84% 74%, 84% 100%, 0 100%); }
 	#msg {
 		position: absolute; left: 0; right: 0; bottom: 8%; z-index: 3; text-align: center;
 		font: 700 28px/1.3 "Segoe UI", Arial, sans-serif; letter-spacing: 2px; color: #8fdbe6;
@@ -95,11 +97,14 @@
 		state = read();
 		receivedAt = performance.now();
 		apply();
+		reportAdvert(); // the game's new address drops the page's own marks
+		reportLength();
 	} );
 
 	window.onYouTubeIframeAPIReady = function ()
 	{
 		player = new YT.Player( "player", {
+			host: "https://www.youtube-nocookie.com", // privacy mode: no tracking cookies, often fewer adverts
 			width: "100%",
 			height: "100%",
 			playerVars: {
@@ -152,6 +157,7 @@
 		{
 			loadedId = state.v;
 			appliedSeq = state.seq;
+			reloads = 0; stuckFor = 0; advert = false;
 			if ( !state.v ) { player.stopVideo(); say( "" ); return; }
 			say( "TUNING..." );
 			var opts = { videoId: state.v };
@@ -161,14 +167,16 @@
 		else if ( state.seq !== appliedSeq )
 		{
 			appliedSeq = state.seq;
-			if ( !state.live ) player.seekTo( expected(), true );
+			if ( !state.live && !advert ) player.seekTo( expected(), true );
 		}
 
 		setVolume( false );
 
 		var s = player.getPlayerState();
 		if ( state.pause ) { if ( s === YT.PlayerState.PLAYING || s === YT.PlayerState.BUFFERING ) player.pauseVideo(); }
-		else if ( s !== YT.PlayerState.PLAYING && s !== YT.PlayerState.BUFFERING && !advert ) player.playVideo();
+		// Never press play on an unstarted (-1) player here: that is how an advert looks, and the game rewrites the
+		// address many times a second (volume) so this runs often. The check below nudges a truly stuck one.
+		else if ( s === YT.PlayerState.PAUSED || s === YT.PlayerState.CUED ) player.playVideo();
 	}
 
 	// ---- video files (DECISIONS TV11): a plain <video>, kept in step the same way ----
@@ -213,13 +221,28 @@
 		video.volume = Math.max( 0, Math.min( 1, state.vol / 100 ) );
 	}
 
-	// Tells the game the file's length: &dur= on the end of this page's own address, without reloading it.
+	// Writes key=value on the end of this page's own address (or removes it for null), without reloading the page:
+	// the game reads the browser's address. Only the page writes these (dur, ad); the game's fragments never have them.
+	function mark( key, value )
+	{
+		var hash = location.hash.replace( /^#/, "" ).replace( new RegExp( "(^|&)" + key + "=[^&]*", "g" ), "" ).replace( /^&/, "" );
+		var next = "#" + hash + (value === null ? "" : (hash ? "&" : "") + key + "=" + value);
+		if ( location.hash !== next ) history.replaceState( null, "", location.pathname + location.search + next );
+	}
+
+	// Tells the game the file's length (&dur=).
 	function reportLength()
 	{
 		if ( !state.u || !hasLength() ) return;
-		var hash = location.hash.replace( /^#/, "" ).replace( /(^|&)dur=[^&]*/g, "" ).replace( /^&/, "" );
-		var next = "#" + hash + (hash ? "&" : "") + "dur=" + video.duration.toFixed( 1 );
-		if ( location.hash !== next ) history.replaceState( null, "", location.pathname + location.search + next );
+		mark( "dur", video.duration.toFixed( 1 ) );
+	}
+
+	// Tells the game an advert is showing (&ad=1), and opens the sheet over the skip button: the game then clicks it.
+	function reportAdvert()
+	{
+		var on = advert && !state.u;
+		document.getElementById( "sheet" ).className = on ? "ad" : "";
+		mark( "ad", on ? "1" : null );
 	}
 
 	function applyFile()
@@ -277,6 +300,28 @@
 	// then, as pressing play or seeking can start the advert over. Only a running video is pulled back into step.
 	var clockAt = -1;
 	var advert = false;
+	var stuckFor = 0;        // ms the player has sat still while it should be playing
+	var reloads = 0;         // reloads of this video, so a broken one isn't reloaded forever
+	var STUCK_AFTER = 12000; // ms still before the video is loaded again
+	var MAX_RELOADS = 3;
+
+	// A broken advert (or a stalled start) leaves the player unstarted or buffering with its clock stopped. After a
+	// while, load the video again at where it should be, a few times at most.
+	function unstick( s, moving )
+	{
+		var still = !moving && (s === -1 || s === YT.PlayerState.BUFFERING || s === YT.PlayerState.CUED);
+		stuckFor = still ? stuckFor + CHECK_EVERY : 0;
+		if ( stuckFor < STUCK_AFTER ) return false;
+		stuckFor = 0;
+		if ( reloads >= MAX_RELOADS ) { say( "VIDEO WON'T START HERE - TRY ANOTHER LINK" ); return true; }
+		reloads++;
+		say( "TUNING..." );
+		var opts = { videoId: state.v };
+		if ( !state.live ) opts.startSeconds = expected();
+		player.loadVideoById( opts );
+		clockAt = -1;
+		return true;
+	}
 	setInterval( function ()
 	{
 		if ( state.u ) { fileTick(); return; }
@@ -285,8 +330,10 @@
 		var now = player.getCurrentTime();
 		var moving = clockAt >= 0 && Math.abs( now - clockAt ) > 0.25;
 		clockAt = now;
-		advert = s === -1 && moving;
-		if ( advert ) { say( "" ); setVolume( true ); return; }
+		// advert is kept by the detector below (every second)
+		if ( advert ) { say( "" ); setVolume( true ); stuckFor = 0; return; }
+		if ( s === YT.PlayerState.PLAYING && moving ) reloads = 0;
+		if ( !state.pause && unstick( s, moving ) ) return;
 
 		if ( state.pause )
 		{
@@ -301,12 +348,28 @@
 			var ended = dur > 0 && want >= dur; // it has ended; the game moves on
 			if ( moving && !ended && Math.abs( now - want ) > DRIFT ) { player.seekTo( want, true ); clockAt = -1; }
 		}
-		else if ( s === YT.PlayerState.PAUSED || s === YT.PlayerState.CUED || s === -1 )
+		else if ( s === YT.PlayerState.PAUSED || s === YT.PlayerState.CUED || (s === -1 && stuckFor === CHECK_EVERY) )
 		{
-			player.playVideo();
+			player.playVideo(); // a still, unstarted player gets one nudge; if it stays still, unstick() reloads it
 		}
 		setVolume( true );
 	}, CHECK_EVERY );
+
+	// Advert detector, every second: YouTube says "unstarted" (-1) while an advert's clock runs.
+	var adClock = -1;
+	var adStill = 0;
+	setInterval( function ()
+	{
+		if ( !ready || !state.v || state.u ) { adClock = -1; advert = false; reportAdvert(); return; }
+		var s = player.getPlayerState();
+		var now = player.getCurrentTime();
+		var moving = adClock >= 0 && Math.abs( now - adClock ) > 0.25;
+		adClock = now;
+		adStill = s === -1 && !moving ? adStill + 1 : 0;
+		if ( s === -1 && moving ) advert = true;
+		else if ( s !== -1 || adStill > 8 ) advert = false; // an advert buffering a moment keeps it; a frozen one is let go (unstick)
+		reportAdvert();
+	}, 1000 );
 </script>
 <script src="https://www.youtube.com/iframe_api"></script>
 </body>
