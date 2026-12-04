@@ -34,7 +34,9 @@
 <title>Sci-Fi RP TV</title>
 <style>
 	html, body { margin: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
-	#player, #player iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+	/* YouTube picks its quality from the player's size, and no setting overrides it: the player is laid out small (320 device
+	   pixels tall) and stretched over the screen (fitPlayer), so videos and adverts top out at 480p (TV14). */
+	#player { position: absolute; left: 0; top: 0; border: 0; transform-origin: 0 0; }
 	#file { position: absolute; inset: 0; width: 100%; height: 100%; background: #000; object-fit: contain; display: none; z-index: 1; }
 	#sheet { position: absolute; inset: 0; z-index: 2; background: transparent; }
 	/* during an advert the bottom-right corner is open, so the game's clicks reach YouTube's skip button (TV13) */
@@ -54,6 +56,10 @@
 <script>
 	"use strict";
 
+	// The size YouTube sees, stretched to fill the page. YouTube picks a step above the player's size (an 854 x 480
+	// player got 720p in Chromium, 569 x 320 got 480p), so this is 320 device pixels tall, whatever the pixel density.
+	var DENSITY = Math.max( 1, window.devicePixelRatio || 1 );
+	var PLAYER_W = Math.round( 569 / DENSITY ), PLAYER_H = Math.round( 320 / DENSITY );
 	var DRIFT = 2.5;        // seconds out of step before the page seeks
 	var CHECK_EVERY = 3000; // ms between checks
 
@@ -101,18 +107,34 @@
 		reportLength();
 	} );
 
+	// Stretch the 854 x 480 player over the whole page (the game's browser is 1280 x 720).
+	function fitPlayer()
+	{
+		var el = document.getElementById( "player" );
+		if ( !el ) return;
+		el.style.width = PLAYER_W + "px";
+		el.style.height = PLAYER_H + "px";
+		el.style.transform = "scale(" + (innerWidth / PLAYER_W) + "," + (innerHeight / PLAYER_H) + ")";
+	}
+	window.addEventListener( "resize", fitPlayer );
+	fitPlayer();
+
+	// YouTube's error 5 ("player error") often comes from a broken advert: load the video again a couple of times first.
+	var errorRetries = 0;
+	var MAX_ERROR_RETRIES = 2;
+
 	window.onYouTubeIframeAPIReady = function ()
 	{
 		player = new YT.Player( "player", {
 			host: "https://www.youtube-nocookie.com", // privacy mode: no tracking cookies, often fewer adverts
-			width: "100%",
-			height: "100%",
+			width: PLAYER_W,
+			height: PLAYER_H,
 			playerVars: {
 				autoplay: 1, controls: 0, disablekb: 1, fs: 0, iv_load_policy: 3, rel: 0, playsinline: 1, cc_load_policy: 0,
 				origin: location.origin
 			},
 			events: {
-				onReady: function () { ready = true; apply(); },
+				onReady: function () { ready = true; fitPlayer(); apply(); },
 				onStateChange: function ( e )
 				{
 					if ( state.u ) return; // a video file is showing; the hidden YouTube player says nothing
@@ -125,6 +147,21 @@
 				onError: function ( e )
 				{
 					if ( state.u ) return;
+					if ( e.data === 5 && state.v && errorRetries < MAX_ERROR_RETRIES )
+					{
+						errorRetries++;
+						say( "TUNING..." );
+						var tried = state.v;
+						setTimeout( function ()
+						{
+							if ( state.v !== tried || state.u ) return; // another video came meanwhile
+							var opts = { videoId: state.v };
+							if ( !state.live ) opts.startSeconds = expected();
+							if ( state.pause ) player.cueVideoById( opts ); else player.loadVideoById( opts );
+							clockAt = -1; stuckFor = 0; advert = false;
+						}, 1500 );
+						return;
+					}
 					var why = { 2: "BAD VIDEO ID", 5: "PLAYER ERROR", 100: "VIDEO NOT FOUND OR PRIVATE", 101: "EMBEDDING NOT ALLOWED", 150: "EMBEDDING NOT ALLOWED", 153: "EMBEDDING REFUSED" };
 					say( why[e.data] || ("PLAYBACK ERROR " + e.data) );
 				}
@@ -157,7 +194,7 @@
 		{
 			loadedId = state.v;
 			appliedSeq = state.seq;
-			reloads = 0; stuckFor = 0; advert = false;
+			reloads = 0; stuckFor = 0; advert = false; errorRetries = 0;
 			if ( !state.v ) { player.stopVideo(); say( "" ); return; }
 			say( "TUNING..." );
 			var opts = { videoId: state.v };
@@ -332,7 +369,7 @@
 		clockAt = now;
 		// advert is kept by the detector below (every second)
 		if ( advert ) { say( "" ); setVolume( true ); stuckFor = 0; return; }
-		if ( s === YT.PlayerState.PLAYING && moving ) reloads = 0;
+		if ( s === YT.PlayerState.PLAYING && moving ) { reloads = 0; errorRetries = 0; }
 		if ( !state.pause && unstick( s, moving ) ) return;
 
 		if ( state.pause )
@@ -365,11 +402,26 @@
 		var now = player.getCurrentTime();
 		var moving = adClock >= 0 && Math.abs( now - adClock ) > 0.25;
 		adClock = now;
-		adStill = s === -1 && !moving ? adStill + 1 : 0;
+		var pausedAd = advert && s === YT.PlayerState.PAUSED; // a skip click that missed the button paused the advert
+		adStill = (s === -1 || pausedAd) && !moving ? adStill + 1 : 0;
 		if ( s === -1 && moving ) advert = true;
-		else if ( s !== -1 || adStill > 8 ) advert = false; // an advert buffering a moment keeps it; a frozen one is let go (unstick)
+		else if ( (s !== -1 && !pausedAd) || adStill > 8 ) advert = false; // an advert buffering a moment keeps it; a frozen one is let go (unstick)
 		reportAdvert();
 	}, 1000 );
+
+	// The game's skip clicks go down a column to find YouTube's skip button; one that misses lands on the advert and
+	// pauses it. While an advert shows and its clock has stopped, press play on it again (TV14).
+	var adResumeClock = -1;
+	var adFrozen = 0;
+	setInterval( function ()
+	{
+		if ( !advert || !ready || state.pause || state.u ) { adFrozen = 0; adResumeClock = -1; return; }
+		var s = player.getPlayerState();
+		var now = player.getCurrentTime();
+		adFrozen = adResumeClock >= 0 && Math.abs( now - adResumeClock ) < 0.05 ? adFrozen + 1 : 0;
+		adResumeClock = now;
+		if ( adFrozen >= 2 && (s === -1 || s === YT.PlayerState.PAUSED) ) { adFrozen = 0; player.playVideo(); }
+	}, 300 );
 </script>
 <script src="https://www.youtube.com/iframe_api"></script>
 </body>
