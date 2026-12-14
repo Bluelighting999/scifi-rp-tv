@@ -5,6 +5,7 @@
 
 		#v=<video id>&p=<seconds>&seq=<n>&vol=<0-100>&pause=<0|1>&live=<0|1>
 		#u=<escaped https address of a video file>&p=...   (DECISIONS TV11: .mp4 / .webm files, played in a <video>)
+		#u=<escaped address of an HLS stream>&hls=1&p=...  (DECISIONS TV15: .m3u8 streams, through hls.js)
 
 	v      the YouTube video to play ("" = nothing)
 	u      instead of v: a video file to play directly (no YouTube, no adverts)
@@ -14,8 +15,10 @@
 	pause  1 while paused at p
 	live   1 for a live stream (no seeking; plays at the live edge)
 
-	The game can't run script in the page, so the page keeps itself in step: every few seconds it compares where the
-	video is with where it should be and seeks if it has drifted (buffering). The one thing it tells the game: a video
+	The game can't run script in the page, so the page keeps itself in step: every second it compares where the video
+	is with where it should be and, if it has drifted (buffering), plays a little faster or slower until it is back in
+	step; only a long way out (10 s) does it seek, and then not again for 15 s (TV15: seeking makes a video buffer
+	again, so seeking after every stall kept slow connections buffering for good). The one thing it tells the game: a video
 	file's length, written back into its own address as &dur=<seconds> (history.replaceState, no reload), which the
 	game reads from the browser's address; YouTube's lengths the game looks up itself.
 
@@ -60,8 +63,29 @@
 	// player got 720p in Chromium, 569 x 320 got 480p), so this is 320 device pixels tall, whatever the pixel density.
 	var DENSITY = Math.max( 1, window.devicePixelRatio || 1 );
 	var PLAYER_W = Math.round( 569 / DENSITY ), PLAYER_H = Math.round( 320 / DENSITY );
-	var DRIFT = 2.5;        // seconds out of step before the page seeks
+	var DRIFT = 2.5;        // seconds out of step before a paused video is moved to where it should be
 	var CHECK_EVERY = 3000; // ms between checks
+	// While playing, being out of step is caught up by playing faster or slower (TV15), not by seeking: a seek throws
+	// away what is buffered, so on a slow connection seeking after every stall kept the video buffering.
+	var SEEK_DRIFT = 10;      // seconds out of step before a playing video seeks after all
+	var SEEK_GRACE = 15000;   // ms after a seek before it may seek again for drift
+	var RATE_START = 1.0;     // seconds out of step to start catching up
+	var RATE_STOP = 0.25;     // ...and to stop
+	var FAST = 1.25, SLOW = 0.75;
+	var lastSeekAt = -1e9;
+	function maySeek() { return performance.now() - lastSeekAt > SEEK_GRACE; }
+	function seeked() { lastSeekAt = performance.now(); }
+
+	// The speed to play at, given how far behind (+) or ahead (-) the video is and the speed it plays at now: keeps a
+	// catch-up going until it is back in step, so it doesn't flick between speeds.
+	function catchUpRate( off, current )
+	{
+		var a = Math.abs( off );
+		if ( a < RATE_STOP ) return 1;
+		if ( current > 1 ) return off > 0 ? current : 1;
+		if ( current < 1 ) return off < 0 ? current : 1;
+		return a > RATE_START ? (off > 0 ? FAST : SLOW) : 1;
+	}
 
 	var state = read();
 	var receivedAt = performance.now();
@@ -86,7 +110,8 @@
 			seq: q.get( "seq" ) || "0",
 			vol: isFinite( vol ) ? Math.max( 0, Math.min( 100, vol ) ) : 0,
 			pause: q.get( "pause" ) === "1",
-			live: q.get( "live" ) === "1"
+			live: q.get( "live" ) === "1",
+			hls: q.get( "hls" ) === "1" || /\.m3u8(\?|$)/i.test( u )
 		};
 	}
 
@@ -204,7 +229,7 @@
 		else if ( state.seq !== appliedSeq )
 		{
 			appliedSeq = state.seq;
-			if ( !state.live && !advert ) player.seekTo( expected(), true );
+			if ( !state.live && !advert ) { player.seekTo( expected(), true ); seeked(); }
 		}
 
 		setVolume( false );
@@ -222,6 +247,56 @@
 	var fileSrc = null;
 	var fileSeq = null;
 
+	// ---- streams (DECISIONS TV15): .m3u8 through hls.js, loaded only when one plays ----
+
+	var HLS_LIB = "https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js";
+	var hls = null;
+	var hlsWaiting = null;   // callbacks waiting for the library, or null when it isn't loading
+	var hlsRetries = 0;
+
+	function loadHls( done )
+	{
+		if ( window.Hls ) { done(); return; }
+		if ( hlsWaiting ) { hlsWaiting.push( done ); return; }
+		hlsWaiting = [ done ];
+		var tag = document.createElement( "script" );
+		tag.src = HLS_LIB;
+		tag.onload = function () { var w = hlsWaiting; hlsWaiting = null; w.forEach( function ( f ) { f(); } ); };
+		tag.onerror = function () { hlsWaiting = null; if ( fileSrc ) say( "THE STREAM PLAYER COULDN'T LOAD" ); };
+		document.head.appendChild( tag );
+	}
+
+	function dropHls()
+	{
+		if ( !hls ) return;
+		try { hls.destroy(); } catch ( x ) { }
+		hls = null;
+	}
+
+	// Points the video element at a file, or at a stream through hls.js (or natively, where the browser plays HLS).
+	function setSource( url, isStream )
+	{
+		dropHls();
+		hlsRetries = 0;
+		if ( !isStream || video.canPlayType( "application/vnd.apple.mpegurl" ) ) { video.src = url; return; }
+		video.removeAttribute( "src" );
+		loadHls( function ()
+		{
+			if ( fileSrc !== url ) return; // another video came meanwhile
+			if ( !window.Hls || !Hls.isSupported() ) { say( "THIS STREAM CAN'T PLAY HERE" ); return; }
+			hls = new Hls( { maxBufferLength: 30, backBufferLength: 30 } );
+			hls.on( Hls.Events.ERROR, function ( e, d )
+			{
+				if ( !d || !d.fatal ) return;
+				if ( d.type === Hls.ErrorTypes.NETWORK_ERROR && hlsRetries++ < 3 ) { hls.startLoad(); return; }
+				if ( d.type === Hls.ErrorTypes.MEDIA_ERROR && hlsRetries++ < 3 ) { hls.recoverMediaError(); return; }
+				say( "THIS STREAM CAN'T PLAY HERE" );
+			} );
+			hls.loadSource( url );
+			hls.attachMedia( video );
+		} );
+	}
+
 	function showFile( on )
 	{
 		video.style.display = on ? "block" : "none";
@@ -232,6 +307,7 @@
 	{
 		if ( fileSrc === null ) return;
 		fileSrc = null;
+		dropHls();
 		video.pause();
 		video.removeAttribute( "src" );
 		video.load();
@@ -242,8 +318,10 @@
 
 	function seekFile()
 	{
-		if ( !hasLength() ) return;
+		if ( !hasLength() ) return; // a live stream (or no length yet): it plays at its live edge
 		video.currentTime = Math.max( 0, Math.min( expected(), video.duration - 0.05 ) );
+		video.playbackRate = 1;
+		seeked();
 	}
 
 	function playFile()
@@ -289,7 +367,8 @@
 			fileSrc = state.u;
 			fileSeq = state.seq;
 			say( "TUNING..." );
-			video.src = state.u;
+			video.playbackRate = 1;
+			setSource( state.u, state.hls );
 		}
 		else if ( state.seq !== fileSeq )
 		{
@@ -312,7 +391,7 @@
 	video.addEventListener( "playing", function () { say( "" ); } );
 	video.addEventListener( "error", function ()
 	{
-		if ( fileSrc ) say( "THIS VIDEO FILE CAN'T PLAY HERE" );
+		if ( fileSrc && !hls ) say( "THIS VIDEO FILE CAN'T PLAY HERE" );
 	} );
 
 	function fileTick()
@@ -329,7 +408,19 @@
 		}
 		if ( fileEnded() ) return; // it has ended; the game moves on
 		if ( video.paused ) { playFile(); return; }
-		if ( Math.abs( video.currentTime - want ) > DRIFT ) seekFile();
+		if ( Math.abs( video.currentTime - want ) > SEEK_DRIFT && maySeek() ) seekFile();
+	}
+
+	// Catching up (TV15): a video file that has drifted plays a little faster or slower until it is back in step.
+	function fileRate()
+	{
+		if ( !state.u || video.readyState < 3 || video.paused || state.pause || !hasLength() || fileEnded() )
+		{
+			if ( video.playbackRate !== 1 ) video.playbackRate = 1;
+			return;
+		}
+		var r = catchUpRate( Math.min( expected(), video.duration ) - video.currentTime, video.playbackRate );
+		if ( r !== video.playbackRate ) video.playbackRate = r;
 	}
 
 	// Stay in step: seek back to where the video should be, and keep it playing or paused as told.
@@ -375,7 +466,7 @@
 		if ( state.pause )
 		{
 			if ( s === YT.PlayerState.PLAYING ) player.pauseVideo();
-			if ( !state.live && Math.abs( now - expected() ) > DRIFT ) { player.seekTo( expected(), true ); clockAt = -1; }
+			if ( !state.live && Math.abs( now - expected() ) > DRIFT ) { player.seekTo( expected(), true ); seeked(); clockAt = -1; }
 			return;
 		}
 		if ( s === YT.PlayerState.PLAYING && !state.live )
@@ -383,7 +474,8 @@
 			var want = expected();
 			var dur = player.getDuration();
 			var ended = dur > 0 && want >= dur; // it has ended; the game moves on
-			if ( moving && !ended && Math.abs( now - want ) > DRIFT ) { player.seekTo( want, true ); clockAt = -1; }
+			// far out (a long stall): seek, then leave it a while to buffer; nearer is caught up by speed (ytRate)
+			if ( moving && !ended && Math.abs( now - want ) > SEEK_DRIFT && maySeek() ) { player.seekTo( want, true ); seeked(); clockAt = -1; }
 		}
 		else if ( s === YT.PlayerState.PAUSED || s === YT.PlayerState.CUED || (s === -1 && stuckFor === CHECK_EVERY) )
 		{
@@ -391,6 +483,28 @@
 		}
 		setVolume( true );
 	}, CHECK_EVERY );
+
+	// Catching up (TV15), every second: a YouTube video that has drifted plays a little faster or slower until it is
+	// back in step (it plays at 1x during adverts, live streams, pauses and buffering).
+	var ytSpeed = 1;
+	function ytRate()
+	{
+		if ( !ready || !state.v || state.u ) { ytSpeed = 1; return; }
+		var s = player.getPlayerState();
+		var r = 1;
+		if ( !advert && !state.live && !state.pause && s === YT.PlayerState.PLAYING )
+		{
+			var dur = player.getDuration();
+			var want = expected();
+			if ( !(dur > 0 && want >= dur) ) r = catchUpRate( want - player.getCurrentTime(), ytSpeed );
+		}
+		if ( r !== ytSpeed || (r !== 1 && player.getPlaybackRate() !== r) )
+		{
+			ytSpeed = r;
+			try { player.setPlaybackRate( r ); } catch ( x ) { }
+		}
+	}
+	setInterval( function () { ytRate(); fileRate(); }, 1000 );
 
 	// Advert detector, every second: YouTube says "unstarted" (-1) while an advert's clock runs.
 	var adClock = -1;
